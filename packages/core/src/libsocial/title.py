@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Any, ClassVar, Generic, NamedTuple, Self, TypeVar
+
+import httpx
 
 from libsocial.cache import DEFAULT_CACHE_DIR, DiskCache
 from libsocial.client import ApiClient
@@ -23,6 +25,7 @@ from libsocial.exceptions import (
 )
 from libsocial.models import ChapterBranch, ChapterT, Relation, TitleT, Volume
 from libsocial.numbering import parse_slug_url
+from libsocial.proxy import Priority, ProxyPool, resolve_proxy_pool, validate_priority
 from libsocial.site import Site
 
 DEFAULT_RATE_LIMIT_RETRIES = 6
@@ -114,6 +117,9 @@ class TitleClient(Generic[TitleT, ChapterT, VolumeT]):
         cache_ttl: float | None = None,
         verbosity: Verbosity = False,
         headers: Mapping[str, str] | None = None,
+        proxy_pool: ProxyPool | None = None,
+        proxies: Sequence[str] | None = None,
+        priority: Priority = "interactive",
     ) -> None:
         """Initialize the client for a title.
 
@@ -137,9 +143,19 @@ class TitleClient(Generic[TitleT, ChapterT, VolumeT]):
                 requests it lets through (``AccessBlockedError``): send what it now expects
                 without waiting for an SDK release. ``None`` (the default) sends the
                 defaults as-is.
+            proxy_pool: Reusable ``ProxyPool`` to route requests through (borrowed — not
+                closed by ``aclose()``). Mutually exclusive with ``proxies``.
+            proxies: Proxy URLs to construct an owned temporary ``ProxyPool`` from (closed by
+                ``aclose()``). Mutually exclusive with ``proxy_pool``.
+            priority: QoS scheduling priority when using a ``ProxyPool`` — ``"interactive"``
+                (default) or ``"bulk"``.
         """
         self._slug_url = parse_slug_url(url)
         self._headers = dict(headers) if headers is not None else None
+        self._priority = validate_priority(priority)
+        self._proxy_pool, self._owns_proxy_pool = resolve_proxy_pool(
+            proxy_pool=proxy_pool, proxies=proxies
+        )
         self._client = self._create_client(self._headers)
         self._cache = DiskCache(
             cache_dir if cache_dir is not None else self.default_cache_dir, ttl=cache_ttl
@@ -152,7 +168,12 @@ class TitleClient(Generic[TitleT, ChapterT, VolumeT]):
         Args:
             headers: The ``headers`` passed to the constructor.
         """
-        return ApiClient(self.site, headers=headers)
+        return ApiClient(
+            self.site,
+            headers=headers,
+            proxy_pool=self._proxy_pool,
+            priority=self._priority,
+        )
 
     @property
     def slug_url(self) -> str:
@@ -171,8 +192,10 @@ class TitleClient(Generic[TitleT, ChapterT, VolumeT]):
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the underlying HTTP client."""
+        """Close the underlying HTTP client (and an owned ``ProxyPool``, if any)."""
         await self._client.aclose()
+        if self._owns_proxy_pool and self._proxy_pool is not None:
+            await self._proxy_pool.aclose()
 
     async def get_info(self, *, refresh: bool = False) -> TitleT:
         """Fetch title metadata: names, cover, summary, genres, tags, authors, teams.
@@ -343,12 +366,13 @@ class TitleClient(Generic[TitleT, ChapterT, VolumeT]):
         chapter_delay: float = 0.0,
         on_chapter: Callable[[int, int], None] | None = None,
         max_rate_limit_retries: int = DEFAULT_RATE_LIMIT_RETRIES,
+        concurrency: int | None = None,
     ) -> list[VolumeT]:
         """Download every chapter of the title, across all its volumes.
 
-        Fetches the chapter list once, then every chapter's content, sequentially, in the
-        API's own order — same pacing/retry/backoff as any other chapter fetch (see
-        ``ApiClient``), plus ``chapter_delay`` on top if given.
+        Fetches the chapter list once, then every chapter's content, preserving the API's own
+        order — sequentially by default without a ``ProxyPool``, or concurrently across the
+        pool when one is configured and ``chapter_delay == 0``.
 
         Resolving translations is checked for the whole title up front, not chapter by
         chapter: if any chapters have more than one translation, this fetches nothing and
@@ -389,15 +413,22 @@ class TitleClient(Generic[TitleT, ChapterT, VolumeT]):
                 exponential backoff. Set to ``0`` to disable this extra layer and let a
                 persistent ``RateLimitError`` end the download immediately (still wrapped in
                 ``DownloadTitleInterruptedError`` with whatever was already fetched).
+            concurrency: Maximum number of chapter fetches in flight at once. ``None`` (the
+                default) uses ``1`` without a ``ProxyPool`` (or when ``chapter_delay > 0``)
+                and scales automatically with pool size (``min(len(pool) * 2, 32)``) when a
+                ``ProxyPool`` is configured and ``chapter_delay == 0``.
 
         Raises:
-            ValueError: If both ``branch_id`` and ``translation_index`` are given.
+            ValueError: If both ``branch_id`` and ``translation_index`` are given, or if
+                ``concurrency`` is less than 1.
             MultipleTitleTranslationsError: If the title has one or more chapters with more
                 than one translation that ``branch_id``/``translation_index`` didn't resolve.
             DownloadTitleInterruptedError: If fetching a chapter fails unrecoverably partway
                 through the download — carries every chapter already fetched.
         """
         self._check_translation_selectors(branch_id, translation_index)
+        if concurrency is not None and concurrency < 1:
+            raise ValueError(f"concurrency must be at least 1, got {concurrency}.")
         raw_chapters = await self._get_chapters()
         planned, unresolved = self._plan_chapters(
             raw_chapters, branch_id=branch_id, translation_index=translation_index
@@ -417,32 +448,85 @@ class TitleClient(Generic[TitleT, ChapterT, VolumeT]):
                 ],
             )
 
-        chapters: list[ChapterT] = []
+        if concurrency is not None:
+            effective_concurrency = concurrency
+        elif self._proxy_pool is not None and chapter_delay == 0:
+            effective_concurrency = min(len(self._proxy_pool) * 2, 32)
+        else:
+            effective_concurrency = 1
+
         total = len(planned)
+        if effective_concurrency == 1 or total <= 1:
+            chapters: list[ChapterT] = []
+            try:
+                with self._reporter.progress(f"Downloading {self._slug_url}", total) as advance:
+                    for index, chapter in enumerate(planned):
+                        chapters.append(
+                            await self._fetch_chapter_riding_out_rate_limits(
+                                chapter.volume,
+                                chapter.number,
+                                chapter.branch_id,
+                                max_rate_limit_retries=max_rate_limit_retries,
+                            )
+                        )
+                        advance()
+                        if on_chapter is not None:
+                            on_chapter(index + 1, total)
+                        if chapter_delay and index < total - 1:
+                            await asyncio.sleep(chapter_delay)
+            except (LibSocialError, httpx.TransportError) as exc:
+                raise DownloadTitleInterruptedError(
+                    self._slug_url,
+                    volumes=self._group_into_volumes(chapters),
+                    completed=len(chapters),
+                    total=total,
+                ) from exc
+            return self._group_into_volumes(chapters)
+
+        results: list[ChapterT | None] = [None] * total
+        completed = 0
+        next_index = 0
+
         try:
             with self._reporter.progress(f"Downloading {self._slug_url}", total) as advance:
-                for index, chapter in enumerate(planned):
-                    chapters.append(
-                        await self._fetch_chapter_riding_out_rate_limits(
-                            chapter.volume,
-                            chapter.number,
-                            chapter.branch_id,
+
+                async def worker() -> None:
+                    nonlocal completed, next_index
+                    while True:
+                        if next_index >= total:
+                            return
+                        index = next_index
+                        next_index += 1
+                        planned_chapter = planned[index]
+                        fetched = await self._fetch_chapter_riding_out_rate_limits(
+                            planned_chapter.volume,
+                            planned_chapter.number,
+                            planned_chapter.branch_id,
                             max_rate_limit_retries=max_rate_limit_retries,
                         )
-                    )
-                    advance()
-                    if on_chapter is not None:
-                        on_chapter(index + 1, total)
-                    if chapter_delay and index < total - 1:
-                        await asyncio.sleep(chapter_delay)
-        except LibSocialError as exc:
+                        results[index] = fetched
+                        completed += 1
+                        advance()
+                        if on_chapter is not None:
+                            on_chapter(completed, total)
+                        if chapter_delay and next_index < total:
+                            await asyncio.sleep(chapter_delay)
+
+                worker_count = min(effective_concurrency, total)
+                async with asyncio.TaskGroup() as group:
+                    for _ in range(worker_count):
+                        group.create_task(worker())
+        except* (LibSocialError, httpx.TransportError) as errors:
+            done_chapters = [item for item in results if item is not None]
             raise DownloadTitleInterruptedError(
                 self._slug_url,
-                volumes=self._group_into_volumes(chapters),
-                completed=len(chapters),
+                volumes=self._group_into_volumes(done_chapters),
+                completed=len(done_chapters),
                 total=total,
-            ) from exc
-        return self._group_into_volumes(chapters)
+            ) from errors.exceptions[0]
+
+        ordered = [item for item in results if item is not None]
+        return self._group_into_volumes(ordered)
 
     @staticmethod
     def _check_translation_selectors(branch_id: int | None, translation_index: int | None) -> None:

@@ -37,6 +37,7 @@ from libsocial.models import (
 )
 from libsocial.numbering import parse_slug_url
 from libsocial.pacing import Pacer, shared_pacer
+from libsocial.proxy import Priority, ProxyLease, ProxyPool, ProxySlotSnapshot
 from libsocial.site import Site
 from libsocial.title import PlannedChapter, TitleClient
 
@@ -63,6 +64,10 @@ __all__ = [
     "Pacer",
     "Person",
     "PlannedChapter",
+    "Priority",
+    "ProxyLease",
+    "ProxyPool",
+    "ProxySlotSnapshot",
     "RateLimitError",
     "RelatedMedia",
     "Relation",

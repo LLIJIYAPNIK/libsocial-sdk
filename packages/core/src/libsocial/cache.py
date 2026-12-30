@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -75,8 +77,24 @@ class DiskCache:
         """Write ``data`` to disk under ``key``, creating the cache directory if needed."""
         path = self._path_for(key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"cached_at": self._clock(), "data": data}
-        path.write_text(json.dumps(payload), encoding="utf-8")
+        payload = json.dumps({"cached_at": self._clock(), "data": data})
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=".tmp-",
+                suffix=".json",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(payload)
+            os.replace(tmp_path, path)
+        except BaseException:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     def stats(self) -> CacheStats:
         """Count the cache's entries and their total size. See ``cache_stats()``."""

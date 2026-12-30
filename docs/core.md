@@ -9,10 +9,17 @@ What it has:
 - [`ApiClient`][libsocial.ApiClient]: the `api.cdnlibs.org` client, scoped to a site by a
   [`Site`][libsocial.Site] (id and origin). It bounds concurrency, retries 429/5xx with
   backoff, and paces requests through a [`Pacer`][libsocial.Pacer] shared by every client
-  in the process that talks to the same host ([`shared_pacer()`][libsocial.shared_pacer]).
+  in the process that talks to the same host ([`shared_pacer()`][libsocial.shared_pacer]) —
+  or routes them across a [`ProxyPool`][libsocial.ProxyPool] for multi-IP egress.
+- [`ProxyPool`][libsocial.ProxyPool]: a reusable pool of HTTP/HTTPS/SOCKS5 proxies (and
+  optionally direct egress) with per-`(proxy, host)` pacing, earliest-available / least-loaded
+  slot selection, `"interactive"` vs `"bulk"` QoS priority, per-`(proxy, host)` cooldown and
+  instant failover, credential masking, and [`ProxySlotSnapshot`][libsocial.ProxySlotSnapshot]
+  observability.
 - [`TitleClient`][libsocial.TitleClient]: one title's metadata, table of contents,
-  translations, chapter fetching and whole-title download, with a disk cache. A site package
-  subclasses it, setting the site and its own models as class attributes.
+  translations, chapter fetching and whole-title download (sequential or concurrent across a
+  `ProxyPool`), with a disk cache. A site package subclasses it, setting the site and its own
+  models as class attributes.
 - [`Catalog`][libsocial.Catalog]: catalog listing and search, and the genre, type and
   status lists, filtered to the site.
 - The shared models (`Title`, `Chapter`, `ChapterBranch`, `Volume`, ...) and exceptions,

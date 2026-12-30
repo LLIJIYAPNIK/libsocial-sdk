@@ -7,7 +7,7 @@ with its own ``ApiClient``/``DiskCache`` rather than a method on the title clien
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Generic, Self, TypeVar
@@ -15,6 +15,7 @@ from typing import Any, Generic, Self, TypeVar
 from libsocial.cache import DEFAULT_CACHE_DIR, DiskCache
 from libsocial.client import ApiClient
 from libsocial.models import CatalogPage, Country, Genre, Label, TitleT
+from libsocial.proxy import Priority, ProxyPool, resolve_proxy_pool, validate_priority
 from libsocial.site import Site
 
 DEFAULT_SORT = "last_chapter_at"
@@ -62,6 +63,9 @@ class Catalog(Generic[TitleT]):
         cache_dir: str | Path | None = None,
         cache_ttl: float | None = None,
         headers: Mapping[str, str] | None = None,
+        proxy_pool: ProxyPool | None = None,
+        proxies: Sequence[str] | None = None,
+        priority: Priority = "interactive",
     ) -> None:
         """Initialize the catalog client.
 
@@ -75,7 +79,17 @@ class Catalog(Generic[TitleT]):
                 ``refresh=True`` on ``list_titles()`` to force one anyway.
             headers: Extra HTTP headers merged over the SDK's defaults, same as
                 ``TitleClient(headers=...)`` — see there.
+            proxy_pool: Reusable ``ProxyPool`` to route requests through (borrowed — not
+                closed by ``aclose()``). Mutually exclusive with ``proxies``.
+            proxies: Proxy URLs to construct an owned temporary ``ProxyPool`` from (closed by
+                ``aclose()``). Mutually exclusive with ``proxy_pool``.
+            priority: QoS scheduling priority when using a ``ProxyPool`` — ``"interactive"``
+                (default) or ``"bulk"``.
         """
+        self._priority = validate_priority(priority)
+        self._proxy_pool, self._owns_proxy_pool = resolve_proxy_pool(
+            proxy_pool=proxy_pool, proxies=proxies
+        )
         self._client = self._create_client(headers)
         self._cache = DiskCache(
             cache_dir if cache_dir is not None else self.default_cache_dir, ttl=cache_ttl
@@ -87,7 +101,12 @@ class Catalog(Generic[TitleT]):
         Args:
             headers: The ``headers`` passed to the constructor.
         """
-        return ApiClient(self.site, headers=headers)
+        return ApiClient(
+            self.site,
+            headers=headers,
+            proxy_pool=self._proxy_pool,
+            priority=self._priority,
+        )
 
     async def __aenter__(self) -> Self:
         return self
@@ -101,8 +120,10 @@ class Catalog(Generic[TitleT]):
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the underlying HTTP client."""
+        """Close the underlying HTTP client (and an owned ``ProxyPool``, if any)."""
         await self._client.aclose()
+        if self._owns_proxy_pool and self._proxy_pool is not None:
+            await self._proxy_pool.aclose()
 
     async def list_titles(
         self,
