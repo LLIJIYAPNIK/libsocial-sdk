@@ -9,6 +9,13 @@ package follows [Semantic Versioning](https://semver.org/). Entries are generate
 `main` whenever a GitHub Release of this package is published — don't hand-edit released
 sections, fix the underlying commit message/PR title instead.
 
+## [1.2.0](https://github.com/LLIJIYAPNIK/libsocial-sdk/compare/core-v1.1.1..core-v1.2.0) - 2026-12-30
+
+### Added
+
+- Add ProxyPool for multi-IP egress with per-proxy pacing, failover, and QoS
+- Add concurrent TitleClient.download_title() and atomic DiskCache writes
+
 ## [1.1.1](https://github.com/LLIJIYAPNIK/libsocial-sdk/compare/core-v1.1.0..core-v1.1.1) - 2026-11-03
 
 ## [1.1.0](https://github.com/LLIJIYAPNIK/libsocial-sdk/compare/core-v1.0.2..core-v1.1.0) - 2026-11-03
