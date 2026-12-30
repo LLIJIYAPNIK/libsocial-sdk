@@ -17,6 +17,14 @@ the models and exceptions — see [libsocial-core](core.md).
 
 ::: libsocial.shared_pacer
 
+::: libsocial.ProxyPool
+
+::: libsocial.ProxySlotSnapshot
+
+::: libsocial.ProxyLease
+
+::: libsocial.Priority
+
 ::: libsocial.PlannedChapter
 
 ## Models

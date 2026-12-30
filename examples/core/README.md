@@ -22,6 +22,7 @@ need both `ranobelib-python-sdk` and `mangalib-python-sdk` installed.
 | [`05_pacing_and_console.py`](05_pacing_and_console.py) | `shared_pacer()` and `Pacer`: two clients for two sites sharing one request rate, measured; `Reporter` and `Verbosity` for progress and logs in the SDK's style |
 | [`06_both_sites.py`](06_both_sites.py) | ranobelib and mangalib together: one franchise in both catalogs, the shared models (`Title`, `Person`, `Cover`, `Tag`, `Team`, `ChapterUser`), one exception hierarchy under `LibSocialError` |
 | [`07_related_titles.py`](07_related_titles.py) | `get_relations()`: adaptations, source, spin-offs across sites — `Relation`, `RelatedMedia` (`site_id`, `kind`, `type`); `Catalog.list_relation_types()`; opening a related title with the client of its site |
+| [`08_proxy_pool.py`](08_proxy_pool.py) | `ProxyPool`: multi-IP HTTP/HTTPS/SOCKS5 egress, borrowed vs owned lifecycle, `Priority` (`"interactive"` vs `"bulk"`), `ProxyLease`, and `ProxySlotSnapshot` observability |
 
 Every name in `libsocial.__all__` appears in at least one of these scripts. `RateLimitError`,
 `AccessBlockedError`, `AuthRequiredError` and `DownloadTitleInterruptedError` appear in 06
