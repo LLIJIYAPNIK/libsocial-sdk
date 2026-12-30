@@ -9,6 +9,12 @@ package follows [Semantic Versioning](https://semver.org/). Entries are generate
 `main` whenever a GitHub Release of this package is published — don't hand-edit released
 sections, fix the underlying commit message/PR title instead.
 
+## [1.1.0](https://github.com/LLIJIYAPNIK/libsocial-sdk/compare/ranobelib-v1.0.0..ranobelib-v1.1.0) - 2026-12-30
+
+### Added
+
+- Add ProxyPool support and pooled illustration downloads in ranobelib
+
 ## [1.0.0](https://github.com/LLIJIYAPNIK/libsocial-sdk/compare/ranobelib-v0.14.1..ranobelib-v1.0.0) - 2026-11-03
 
 ### Added
