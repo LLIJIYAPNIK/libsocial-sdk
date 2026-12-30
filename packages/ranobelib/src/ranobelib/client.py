@@ -7,12 +7,12 @@ site to ranobelib.me, so it keeps the constructor it always had, without a ``sit
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 import httpx
 
 from libsocial import ApiClient as _CoreApiClient
-from libsocial import Pacer
+from libsocial import Pacer, Priority, ProxyPool
 from libsocial.client import API_BASE_URL
 from ranobelib._http import RANOBELIB
 
@@ -49,6 +49,9 @@ class ApiClient(_CoreApiClient):
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] | None = None,
         pacer: Pacer | None = None,
+        proxy_pool: ProxyPool | None = None,
+        proxies: Sequence[str] | None = None,
+        priority: Priority = "interactive",
     ) -> None:
         """Initialize the client.
 
@@ -61,7 +64,8 @@ class ApiClient(_CoreApiClient):
                 given here replaces the default one, matched case-insensitively.
             max_concurrency: Maximum number of requests in flight at once.
             request_delay: Minimum time, in seconds, between the start of one request and
-                the next. ``None`` (the default) uses ``DEFAULT_REQUEST_DELAY``.
+                the next. ``None`` (the default) uses ``DEFAULT_REQUEST_DELAY`` without a
+                ``ProxyPool`` or the pool's ``request_delay`` with one.
             max_retries: How many times to retry a 429 or 5xx response before raising.
             retry_base_delay: Base delay, in seconds, for exponential backoff between
                 retries (doubled per attempt), unless a 429's ``Retry-After`` says otherwise.
@@ -70,9 +74,20 @@ class ApiClient(_CoreApiClient):
                 on this clock instead of the process-wide one. Overridable for tests.
             pacer: Pacer to space request starts with — see ``libsocial.ApiClient``.
                 Takes precedence over ``clock``.
+            proxy_pool: Reusable ``ProxyPool`` to route requests through (borrowed — not
+                closed by ``aclose()``). Mutually exclusive with ``proxies``.
+            proxies: Proxy URLs to construct an owned temporary ``ProxyPool`` from (closed by
+                ``aclose()``). Mutually exclusive with ``proxy_pool``.
+            priority: QoS scheduling priority when using a ``ProxyPool`` — ``"interactive"``
+                (default) or ``"bulk"``.
         """
         if pacer is None and clock is not None:
             pacer = Pacer(clock=clock)
+        effective_delay = (
+            request_delay
+            if request_delay is not None or proxy_pool is not None or proxies is not None
+            else DEFAULT_REQUEST_DELAY
+        )
         super().__init__(
             RANOBELIB,
             base_url=base_url,
@@ -80,9 +95,12 @@ class ApiClient(_CoreApiClient):
             transport=transport,
             headers=headers,
             max_concurrency=max_concurrency,
-            request_delay=DEFAULT_REQUEST_DELAY if request_delay is None else request_delay,
+            request_delay=effective_delay,
             max_retries=max_retries,
             retry_base_delay=retry_base_delay,
             sleep=sleep,
             pacer=pacer,
+            proxy_pool=proxy_pool,
+            proxies=proxies,
+            priority=priority,
         )

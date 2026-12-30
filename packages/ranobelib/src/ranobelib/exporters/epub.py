@@ -10,10 +10,12 @@ from typing import ClassVar
 import httpx
 from ebooklib import epub
 
+from libsocial import Priority, ProxyPool
 from ranobelib._http import browser_headers
 from ranobelib.exporters import register
 from ranobelib.exporters._illustrations import (
     download_images,
+    download_images_via_pool,
     extract_image_urls,
     guess_extension,
     media_type_for,
@@ -30,16 +32,25 @@ class EpubExporter:
 
     format: ClassVar[str] = "epub"
 
-    def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        proxy_pool: ProxyPool | None = None,
+        priority: Priority = "interactive",
+    ) -> None:
         """Initialize the exporter.
 
         Args:
             transport: Custom ``httpx`` transport for the image-downloading client, e.g. a
                 mock transport for tests. Not part of the ``Exporter`` protocol itself —
-                ``RanobeLib.export()`` always constructs exporters with no arguments, so
-                this is only reachable by instantiating ``EpubExporter`` directly.
+                ``RanobeLib.export()`` passes ``proxy_pool`` automatically when configured.
+            proxy_pool: Optional ``ProxyPool`` to route illustration downloads through.
+            priority: QoS scheduling priority when using ``proxy_pool``.
         """
         self._transport = transport
+        self._proxy_pool = proxy_pool
+        self._priority = priority
 
     async def export(
         self,
@@ -77,27 +88,45 @@ class EpubExporter:
 
         # Browser headers: cover.cdnlibs.org's edge answers requests without a (non-empty)
         # Referer with a 403, same as the API (see docs/api-notes.md, section "WAF 403").
-        async with httpx.AsyncClient(
-            timeout=15.0,
-            follow_redirects=True,
-            transport=self._transport,
-            headers=browser_headers(headers),
-        ) as client:
-            cover_url = pick_cover_url(title.cover)
+        cover_url = pick_cover_url(title.cover)
+        image_urls = list(
+            dict.fromkeys(
+                url
+                for chapter in chapters
+                for url in extract_image_urls(chapter_body_html(chapter))
+            )
+        )
+        effective_headers = browser_headers(headers)
+        if self._proxy_pool is not None:
             if cover_url is not None:
-                cover_images = await download_images(client, [cover_url])
+                cover_images = await download_images_via_pool(
+                    self._proxy_pool,
+                    [cover_url],
+                    headers=effective_headers,
+                    priority=self._priority,
+                )
                 cover_bytes = cover_images.get(cover_url)
                 if cover_bytes is not None:
                     book.set_cover(f"cover{guess_extension(cover_url)}", cover_bytes)
-
-            image_urls = list(
-                dict.fromkeys(
-                    url
-                    for chapter in chapters
-                    for url in extract_image_urls(chapter_body_html(chapter))
-                )
+            images = await download_images_via_pool(
+                self._proxy_pool,
+                image_urls,
+                headers=effective_headers,
+                priority=self._priority,
             )
-            images = await download_images(client, image_urls)
+        else:
+            async with httpx.AsyncClient(
+                timeout=15.0,
+                follow_redirects=True,
+                transport=self._transport,
+                headers=effective_headers,
+            ) as client:
+                if cover_url is not None:
+                    cover_images = await download_images(client, [cover_url])
+                    cover_bytes = cover_images.get(cover_url)
+                    if cover_bytes is not None:
+                        book.set_cover(f"cover{guess_extension(cover_url)}", cover_bytes)
+                images = await download_images(client, image_urls)
 
         url_to_local: dict[str, str] = {}
         for index, (url, data) in enumerate(images.items(), start=1):

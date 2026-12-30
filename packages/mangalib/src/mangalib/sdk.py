@@ -15,7 +15,7 @@ from typing import Any, TypeVar
 
 import httpx
 
-from libsocial import TitleClient
+from libsocial import Priority, ProxyPool, TitleClient
 from libsocial.console import Verbosity
 from libsocial.exceptions import ChapterNotFoundError
 from libsocial.title import DEFAULT_RATE_LIMIT_RETRIES, PlannedChapter
@@ -24,7 +24,12 @@ from mangalib._http import MANGALIB, image_headers
 from mangalib.cache import DEFAULT_CACHE_DIR
 from mangalib.client import ApiClient
 from mangalib.exporters import EXPORTERS
-from mangalib.images import DEFAULT_IMAGE_CONCURRENCY
+from mangalib.images import (
+    DEFAULT_IMAGE_CONCURRENCY,
+    DEFAULT_MAX_BUFFERED_PAGES,
+    DEFAULT_PREFETCH_CHAPTERS,
+    MAX_POOLED_IMAGE_CONCURRENCY,
+)
 from mangalib.models import Chapter, ChapterBranch, ImageServer, Page, Title, Volume
 
 __all__ = ["DEFAULT_RATE_LIMIT_RETRIES", "DEFAULT_SAMPLE_SIZE", "MangaLib"]
@@ -71,6 +76,9 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
         cache_ttl: float | None = None,
         verbosity: Verbosity = False,
         headers: Mapping[str, str] | None = None,
+        proxy_pool: ProxyPool | None = None,
+        proxies: Sequence[str] | None = None,
+        priority: Priority = "interactive",
     ) -> None:
         """Initialize the SDK for a title.
 
@@ -94,6 +102,12 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
                 downloads. Meant for when the site's edge protection changes which requests
                 it lets through (``AccessBlockedError``). ``None`` (the default) sends the
                 defaults as-is.
+            proxy_pool: Reusable ``ProxyPool`` to route API and page image requests through
+                (borrowed — not closed by ``aclose()``). Mutually exclusive with ``proxies``.
+            proxies: Proxy URLs to construct an owned temporary ``ProxyPool`` from (closed by
+                ``aclose()``). Mutually exclusive with ``proxy_pool``.
+            priority: QoS scheduling priority when using a ``ProxyPool`` — ``"interactive"``
+                (default) or ``"bulk"``.
         """
         super().__init__(
             url,
@@ -101,21 +115,34 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
             cache_ttl=cache_ttl,
             verbosity=verbosity,
             headers=headers,
+            proxy_pool=proxy_pool,
+            proxies=proxies,
+            priority=priority,
         )
         self._image_client: httpx.AsyncClient | None = None
         self._image_fetcher: images.ImageFetcher | None = None
         self._image_servers: list[ImageServer] | None = None
 
     def _create_client(self, headers: Mapping[str, str] | None) -> ApiClient:
-        return ApiClient(headers=headers)
+        return ApiClient(
+            headers=headers,
+            proxy_pool=self._proxy_pool,
+            priority=self._priority,
+        )
 
     def _create_image_client(self) -> httpx.AsyncClient:
         """The HTTP client page images are downloaded with — separate from the API's: other
         hosts, no ``Site-Id``, ``Accept: image/*``."""
         return httpx.AsyncClient(headers=image_headers(self._headers), timeout=30.0)
 
-    def _create_image_fetcher(self, client: httpx.AsyncClient) -> images.ImageFetcher:
+    def _create_image_fetcher(self, client: httpx.AsyncClient | None) -> images.ImageFetcher:
         """The paced, retried fetcher page requests go through."""
+        if self._proxy_pool is not None:
+            return images.ImageFetcher(
+                proxy_pool=self._proxy_pool,
+                priority=self._priority,
+                headers=self._headers,
+            )
         return images.ImageFetcher(client, request_delay=images.DEFAULT_IMAGE_REQUEST_DELAY)
 
     async def aclose(self) -> None:
@@ -198,7 +225,7 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
         chapter: Chapter,
         *,
         server: str | None = None,
-        concurrency: int = DEFAULT_IMAGE_CONCURRENCY,
+        concurrency: int | None = None,
     ) -> list[bytes]:
         """Download every page image of a fetched chapter, in reading order.
 
@@ -208,8 +235,9 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
             chapter: A chapter fetched with ``get_chapter()`` (or ``get_chapters()``,
                 ``get_volume()``, ...): one from ``get_table_of_contents()`` has no pages.
             server: The ``ImageServer.id`` to try first — see ``download_page()``.
-            concurrency: How many pages to download at once. The pacing per image host
-                applies on top, so more than a few mostly adds waiting.
+            concurrency: How many pages to download at once. ``None`` (the default) uses
+                ``DEFAULT_IMAGE_CONCURRENCY`` (``5``) without a ``ProxyPool``, or
+                ``min(5 * len(pool), 100)`` with a ``ProxyPool``.
 
         Raises:
             ValueError: If ``server`` isn't one of ``list_image_servers()``, or
@@ -217,15 +245,16 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
             PageDownloadError: If a page couldn't be downloaded from any server; the other
                 downloads still in flight are cancelled.
         """
-        order = await self._server_order(server, concurrency)
-        return await self._download_all(chapter.pages, order, concurrency)
+        effective = self._resolve_image_concurrency(concurrency)
+        order = await self._server_order(server, effective)
+        return await self._download_all(chapter.pages, order, effective)
 
     async def chapter_size(
         self,
         chapter: Chapter,
         *,
         server: str | None = None,
-        concurrency: int = DEFAULT_IMAGE_CONCURRENCY,
+        concurrency: int | None = None,
     ) -> int:
         """The exact size in bytes of a fetched chapter's page images, without downloading them.
 
@@ -236,7 +265,8 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
         Args:
             chapter: A chapter fetched with ``get_chapter()`` (or another fetching method).
             server: The ``ImageServer.id`` to try first — see ``download_page()``.
-            concurrency: How many pages to ask about at once.
+            concurrency: How many pages to ask about at once. ``None`` scales with
+                ``ProxyPool`` size or defaults to ``DEFAULT_IMAGE_CONCURRENCY``.
 
         Raises:
             ValueError: If ``chapter`` has no pages (not fetched), ``server`` isn't one of
@@ -248,10 +278,11 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
                 f"Chapter {chapter.volume}/{chapter.number} has no pages to size — fetch it "
                 "with get_chapter() first; get_table_of_contents() doesn't include pages."
             )
-        order = await self._server_order(server, concurrency)
+        effective = self._resolve_image_concurrency(concurrency)
+        order = await self._server_order(server, effective)
         fetcher = self._fetcher()
         sizes = await _gather_bounded(
-            [_bind(fetcher.size, page, order) for page in chapter.pages], concurrency
+            [_bind(fetcher.size, page, order) for page in chapter.pages], effective
         )
         return sum(sizes)
 
@@ -260,7 +291,7 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
         volume: Volume,
         *,
         server: str | None = None,
-        concurrency: int = DEFAULT_IMAGE_CONCURRENCY,
+        concurrency: int | None = None,
     ) -> int:
         """The exact size in bytes of a fetched volume's page images — ``chapter_size()`` summed.
 
@@ -268,7 +299,7 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
             volume: A volume fetched with ``get_volume()``/``get_volumes()``/
                 ``download_title()``.
             server: The ``ImageServer.id`` to try first — see ``download_page()``.
-            concurrency: How many pages to ask about at once.
+            concurrency: How many pages to ask about at once (``None`` uses the default).
 
         Raises:
             ValueError: See ``chapter_size()``.
@@ -286,7 +317,7 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
         branch_id: int | None = None,
         translation_index: int | None = None,
         server: str | None = None,
-        concurrency: int = DEFAULT_IMAGE_CONCURRENCY,
+        concurrency: int | None = None,
     ) -> int:
         """Estimate the whole title's page images in bytes, from a sample of its chapters.
 
@@ -303,7 +334,7 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
                 ``translation_index``.
             translation_index: Same as ``download_title(translation_index=...)``.
             server: The ``ImageServer.id`` to try first — see ``download_page()``.
-            concurrency: How many pages to ask about at once.
+            concurrency: How many pages to ask about at once (``None`` uses the default).
 
         Returns:
             The estimated size in bytes, or ``0`` if the title has no chapter with an open
@@ -322,7 +353,7 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
         self._check_translation_selectors(branch_id, translation_index)
         if sample_size < 1:
             raise ValueError(f"sample_size must be at least 1, got {sample_size}.")
-        _check_concurrency(concurrency)
+        effective = self._resolve_image_concurrency(concurrency)
 
         planned, _ = self._plan_chapters(
             await self._get_chapters(), branch_id=branch_id, translation_index=translation_index
@@ -338,9 +369,7 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
             for volume_str, number, selected_branch_id in sample:
                 chapter = await self._fetch_chapter(volume_str, number, selected_branch_id)
                 if chapter.pages:
-                    total += await self.chapter_size(
-                        chapter, server=server, concurrency=concurrency
-                    )
+                    total += await self.chapter_size(chapter, server=server, concurrency=effective)
                 advance()
         return round(total / len(sample) * len(planned))
 
@@ -351,15 +380,21 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
         fmt: str,
         path: str | Path,
         server: str | None = None,
-        concurrency: int = DEFAULT_IMAGE_CONCURRENCY,
+        concurrency: int | None = None,
         on_chapter: Callable[[int, int], None] | None = None,
+        prefetch_chapters: int | None = None,
+        max_buffered_pages: int = DEFAULT_MAX_BUFFERED_PAGES,
     ) -> Path:
         """Export fetched chapters to one file, downloading their page images as it goes.
 
         One chapter, several, a volume, several, or a whole title — ``download_title()``'s
         result — all go in: volumes are expanded into their chapters, in order. Pages are
-        downloaded chapter by chapter (as ``download_pages()`` does it) and written into the
-        file, which only appears at ``path`` once complete.
+        downloaded and written into the file, which only appears at ``path`` once complete.
+
+        When ``prefetch_chapters > 1`` (enabled automatically when a ``ProxyPool`` is
+        configured), upcoming chapters are prefetched concurrently through the shared page
+        concurrency limit while earlier chapters finish and flush to disk, bounded by
+        ``max_buffered_pages`` so memory stays controlled even on huge titles.
 
         Args:
             chapters: Fetched chapters and/or volumes, in the order they should appear.
@@ -367,16 +402,25 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
                 ``"pdf"`` when the ``pdf`` extra (img2pdf) is installed.
             path: Where to write the exported file.
             server: The ``ImageServer.id`` to try first — see ``download_page()``.
-            concurrency: How many pages to download at once.
+            concurrency: How many pages to download at once across active chapters. ``None``
+                (the default) uses ``DEFAULT_IMAGE_CONCURRENCY`` (``5``) without a
+                ``ProxyPool``, or ``min(5 * len(pool), 100)`` with a ``ProxyPool``.
             on_chapter: Called with ``(completed, total)`` after each chapter is written —
                 the same progress hook as ``download_title(on_chapter=...)``, independent of
                 ``verbosity``.
+            prefetch_chapters: How many chapters may download concurrently ahead of the
+                writer. ``None`` (the default) uses ``1`` without a ``ProxyPool`` and
+                ``min(DEFAULT_PREFETCH_CHAPTERS, len(chapters))`` with a ``ProxyPool``.
+            max_buffered_pages: Soft RAM cap on prefetched pages buffered ahead of the
+                chapter currently being written. The active chapter always downloads even if
+                it alone exceeds this limit.
 
         Raises:
             ValueError: If ``fmt`` isn't a registered format, there are no chapters, one of
                 them has no pages (not fetched), ``server`` isn't one of
-                ``list_image_servers()``, or ``concurrency`` is less than 1 — all checked
-                before anything is downloaded.
+                ``list_image_servers()``, or ``concurrency`` / ``prefetch_chapters`` /
+                ``max_buffered_pages`` is less than 1 — all checked before anything is
+                downloaded.
             PageDownloadError: If a page couldn't be downloaded from any server. Nothing is
                 written to ``path`` then.
         """
@@ -394,26 +438,64 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
                     "get_chapter() (or download_title(), ...) first; get_table_of_contents() "
                     "doesn't include pages."
                 )
-        order = await self._server_order(server, concurrency)
+        if prefetch_chapters is not None and prefetch_chapters < 1:
+            raise ValueError(f"prefetch_chapters must be at least 1, got {prefetch_chapters}.")
+        if max_buffered_pages < 1:
+            raise ValueError(f"max_buffered_pages must be at least 1, got {max_buffered_pages}.")
+
+        effective_concurrency = self._resolve_image_concurrency(concurrency)
+        order = await self._server_order(server, effective_concurrency)
         title = await self.get_info()
 
-        async def fetch_pages(chapter: Chapter) -> list[bytes]:
-            return await self._download_all(chapter.pages, order, concurrency)
+        effective_prefetch = (
+            prefetch_chapters
+            if prefetch_chapters is not None
+            else (min(DEFAULT_PREFETCH_CHAPTERS, len(flat)) if self._proxy_pool is not None else 1)
+        )
 
         total = len(flat)
         completed = 0
         with self._reporter.progress(f"Exporting to {fmt}", total) as advance:
+            if effective_prefetch <= 1 or total <= 1:
 
-            def chapter_done() -> None:
+                async def fetch_pages(chapter: Chapter) -> list[bytes]:
+                    return await self._download_all(chapter.pages, order, effective_concurrency)
+
+                def chapter_done() -> None:
+                    nonlocal completed
+                    completed += 1
+                    advance()
+                    if on_chapter is not None:
+                        on_chapter(completed, total)
+
+                return await exporter_cls().export(
+                    title, flat, Path(path), fetch_pages=fetch_pages, on_chapter=chapter_done
+                )
+
+            pipeline = _ChapterPrefetchPipeline(
+                chapters=flat,
+                fetcher=self._fetcher(),
+                order=order,
+                concurrency=effective_concurrency,
+                prefetch_chapters=effective_prefetch,
+                max_buffered_pages=max_buffered_pages,
+            )
+
+            def chapter_done_pipelined() -> None:
                 nonlocal completed
                 completed += 1
                 advance()
                 if on_chapter is not None:
                     on_chapter(completed, total)
 
-            return await exporter_cls().export(
-                title, flat, Path(path), fetch_pages=fetch_pages, on_chapter=chapter_done
-            )
+            async with pipeline:
+                return await exporter_cls().export(
+                    title,
+                    flat,
+                    Path(path),
+                    fetch_pages=pipeline.fetch,
+                    on_chapter=chapter_done_pipelined,
+                )
 
     def _plan_chapters(
         self,
@@ -455,6 +537,17 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
             for chapter in planned
         ], unresolved
 
+    def _resolve_image_concurrency(self, concurrency: int | None) -> int:
+        if concurrency is not None:
+            _check_concurrency(concurrency)
+            return concurrency
+        if self._proxy_pool is not None:
+            return min(
+                DEFAULT_IMAGE_CONCURRENCY * len(self._proxy_pool),
+                MAX_POOLED_IMAGE_CONCURRENCY,
+            )
+        return DEFAULT_IMAGE_CONCURRENCY
+
     async def _server_order(self, server: str | None, concurrency: int) -> list[ImageServer]:
         """Check ``concurrency`` and resolve the servers to try, before any page request."""
         _check_concurrency(concurrency)
@@ -470,9 +563,142 @@ class MangaLib(TitleClient[Title, Chapter, Volume]):
 
     def _fetcher(self) -> images.ImageFetcher:
         if self._image_fetcher is None:
-            self._image_client = self._create_image_client()
-            self._image_fetcher = self._create_image_fetcher(self._image_client)
+            if self._proxy_pool is not None:
+                self._image_fetcher = self._create_image_fetcher(None)
+            else:
+                self._image_client = self._create_image_client()
+                self._image_fetcher = self._create_image_fetcher(self._image_client)
         return self._image_fetcher
+
+
+class _ChapterPrefetchPipeline:
+    """Bounded chapter prefetching for ``MangaLib.export()``.
+
+    Starts downloading up to ``prefetch_chapters`` chapters concurrently through a shared
+    page concurrency semaphore while keeping buffered pages bounded by
+    ``max_buffered_pages``. Always allows the next chapter needed by the exporter to run so
+    a single very long chapter can never deadlock the pipeline.
+    """
+
+    def __init__(
+        self,
+        *,
+        chapters: list[Chapter],
+        fetcher: images.ImageFetcher,
+        order: list[ImageServer],
+        concurrency: int,
+        prefetch_chapters: int,
+        max_buffered_pages: int,
+    ) -> None:
+        self._chapters = chapters
+        self._fetcher = fetcher
+        self._order = order
+        self._page_semaphore = asyncio.Semaphore(concurrency)
+        self._prefetch_chapters = prefetch_chapters
+        self._max_buffered_pages = max_buffered_pages
+        self._next_to_start = 0
+        self._next_to_consume = 0
+        self._buffered_pages = 0
+        self._in_flight: dict[int, asyncio.Task[list[bytes]]] = {}
+        self._results: dict[int, list[bytes]] = {}
+        self._errors: dict[int, BaseException] = {}
+        self._ready: dict[int, asyncio.Event] = {
+            index: asyncio.Event() for index in range(len(chapters))
+        }
+
+    async def __aenter__(self) -> _ChapterPrefetchPipeline:
+        self._schedule()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: object,
+        exc: object,
+        traceback: object,
+    ) -> None:
+        await self._cancel_all()
+
+    async def fetch(self, chapter: Chapter) -> list[bytes]:
+        index = self._next_to_consume
+        assert self._chapters[index] is chapter
+        self._schedule()
+        await self._ready[index].wait()
+        self._in_flight.pop(index, None)
+        self._next_to_consume += 1
+        self._buffered_pages = max(0, self._buffered_pages - len(chapter.pages))
+
+        error = self._errors.pop(index, None)
+        if error is not None:
+            await self._cancel_all()
+            raise error
+
+        pages = self._results.pop(index)
+        self._schedule()
+        return pages
+
+    def _schedule(self) -> None:
+        while self._next_to_start < len(self._chapters):
+            active = self._next_to_start - self._next_to_consume
+            if active >= self._prefetch_chapters:
+                break
+            if (
+                self._next_to_start > self._next_to_consume
+                and self._buffered_pages >= self._max_buffered_pages
+            ):
+                break
+            index = self._next_to_start
+            self._next_to_start += 1
+            chapter = self._chapters[index]
+            self._buffered_pages += len(chapter.pages)
+            self._in_flight[index] = asyncio.create_task(self._download_chapter(index, chapter))
+
+    async def _download_chapter(self, index: int, chapter: Chapter) -> list[bytes]:
+        try:
+            data = await _gather_with_semaphore(
+                [_bind(self._fetcher.download, page, self._order) for page in chapter.pages],
+                self._page_semaphore,
+            )
+        except asyncio.CancelledError:
+            self._ready[index].set()
+            raise
+        except BaseException as exc:
+            self._errors[index] = exc
+            self._ready[index].set()
+            # Stop prefetching chapters after a failed one to avoid wasted bandwidth.
+            for later_index, task in list(self._in_flight.items()):
+                if later_index > index and not task.done():
+                    task.cancel()
+            return []
+        else:
+            self._results[index] = data
+            self._ready[index].set()
+            return data
+
+    async def _cancel_all(self) -> None:
+        tasks = [task for task in self._in_flight.values() if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._in_flight.clear()
+        self._results.clear()
+
+
+async def _gather_with_semaphore(
+    calls: list[Callable[[], Awaitable[_T]]], semaphore: asyncio.Semaphore
+) -> list[_T]:
+    """Run ``calls`` under an existing ``semaphore``, returning results in input order."""
+
+    async def bounded(call: Callable[[], Awaitable[_T]]) -> _T:
+        async with semaphore:
+            return await call()
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(bounded(call)) for call in calls]
+    except* Exception as errors:
+        raise errors.exceptions[0] from None
+    return [task.result() for task in tasks]
 
 
 def _branch_is_open(branch: dict[str, Any]) -> bool:

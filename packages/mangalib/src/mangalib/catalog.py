@@ -7,10 +7,11 @@ this class points it at mangalib.me and its own models.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from libsocial import Catalog as _CoreCatalog
+from libsocial import Priority, ProxyPool
 from libsocial.catalog import DEFAULT_SORT, MAX_PER_PAGE, MIN_PER_PAGE
 from mangalib._http import MANGALIB
 from mangalib.cache import DEFAULT_CACHE_DIR
@@ -46,6 +47,9 @@ class Catalog(_CoreCatalog[Title]):
         cache_dir: str | Path | None = None,
         cache_ttl: float | None = None,
         headers: Mapping[str, str] | None = None,
+        proxy_pool: ProxyPool | None = None,
+        proxies: Sequence[str] | None = None,
+        priority: Priority = "interactive",
     ) -> None:
         """Initialize the catalog client.
 
@@ -58,12 +62,25 @@ class Catalog(_CoreCatalog[Title]):
                 ``refresh=True`` on ``list_titles()`` to force one anyway.
             headers: Extra HTTP headers merged over the SDK's defaults, same as
                 ``MangaLib(headers=...)`` — see there.
+            proxy_pool: Reusable ``ProxyPool`` to route requests through (borrowed — not
+                closed by ``aclose()``). Mutually exclusive with ``proxies``.
+            proxies: Proxy URLs to construct an owned temporary ``ProxyPool`` from (closed by
+                ``aclose()``). Mutually exclusive with ``proxy_pool``.
+            priority: QoS scheduling priority when using a ``ProxyPool`` — ``"interactive"``
+                (default) or ``"bulk"``.
         """
         super().__init__(
             cache_dir=cache_dir if cache_dir is not None else DEFAULT_CACHE_DIR,
             cache_ttl=cache_ttl,
             headers=headers,
+            proxy_pool=proxy_pool,
+            proxies=proxies,
+            priority=priority,
         )
 
     def _create_client(self, headers: Mapping[str, str] | None) -> ApiClient:
-        return ApiClient(headers=headers)
+        return ApiClient(
+            headers=headers,
+            proxy_pool=self._proxy_pool,
+            priority=self._priority,
+        )

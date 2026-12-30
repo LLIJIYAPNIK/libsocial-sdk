@@ -1,5 +1,6 @@
 """Async Python SDK for mangalib.me."""
 
+from libsocial import Priority, ProxyPool, ProxySlotSnapshot
 from mangalib.cache import CacheStats, cache_stats, clear_cache
 from mangalib.catalog import Catalog
 from mangalib.exceptions import (
@@ -55,6 +56,9 @@ __all__ = [
     "MultipleTranslationsError",
     "Page",
     "PageDownloadError",
+    "Priority",
+    "ProxyPool",
+    "ProxySlotSnapshot",
     "RateLimitError",
     "RelatedMedia",
     "Relation",

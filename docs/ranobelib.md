@@ -111,6 +111,16 @@ for relation in await lib.get_relations():
         print(relation.media.slug_url)  # Open with RanobeLib(relation.media.slug_url).
 ```
 
+### Multi-IP egress (`ProxyPool`)
+
+Pass a shared [`ProxyPool`][ranobelib.ProxyPool] (`proxy_pool=pool`) or a list of HTTP/HTTPS/
+SOCKS5 proxies (`proxies=[...]`) to [`RanobeLib`][ranobelib.RanobeLib] and
+[`Catalog`][ranobelib.Catalog] to scale bulk chapter downloads across multiple egress IPs
+while preserving per-`(proxy, host)` pacing and prioritizing `"interactive"` requests over
+`"bulk"` ones. When a `ProxyPool` is configured, `download_title()` fetches chapters
+concurrently and `export(fmt="epub" | "pdf")` routes cover and illustration downloads through
+the pool as well.
+
 ## Examples
 
 [`examples/ranobelib/`](https://github.com/LLIJIYAPNIK/libsocial-sdk/tree/main/examples/ranobelib)
