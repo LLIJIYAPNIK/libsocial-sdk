@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, ClassVar, Self
 
@@ -20,6 +20,13 @@ from libsocial.exceptions import (
     TitleNotFoundError,
 )
 from libsocial.pacing import Pacer, shared_pacer
+from libsocial.proxy import (
+    Priority,
+    ProxyLease,
+    ProxyPool,
+    resolve_proxy_pool,
+    validate_priority,
+)
 from libsocial.site import Site
 
 API_BASE_URL = "https://api.cdnlibs.org/api"
@@ -69,6 +76,9 @@ class ApiClient:
         retry_base_delay: float = 1.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         pacer: Pacer | None = None,
+        proxy_pool: ProxyPool | None = None,
+        proxies: Sequence[str] | None = None,
+        priority: Priority = "interactive",
     ) -> None:
         """Initialize the client.
 
@@ -98,8 +108,24 @@ class ApiClient:
             pacer: Pacer to space request starts with. ``None`` (the default) uses the
                 process-wide one for ``base_url``'s host (``shared_pacer()``); pass a
                 separate ``Pacer`` to opt out of sharing, or one with a fake clock in tests.
+            proxy_pool: Reusable ``ProxyPool`` to route requests through (borrowed — not
+                closed by ``aclose()``). Mutually exclusive with ``proxies``.
+            proxies: Proxy URLs to construct an owned temporary ``ProxyPool`` from (closed by
+                ``aclose()``). Mutually exclusive with ``proxy_pool``.
+            priority: QoS scheduling priority when using a ``ProxyPool`` — ``"interactive"``
+                (default) or ``"bulk"``.
         """
+        self._priority = validate_priority(priority)
+        self._request_delay_override = request_delay
+        self._proxy_pool, self._owns_proxy_pool = resolve_proxy_pool(
+            proxy_pool=proxy_pool,
+            proxies=proxies,
+            request_delay=request_delay,
+            timeout=timeout,
+            sleep=sleep,
+        )
         self.site = site
+        self._timeout = timeout
         self._http = httpx.AsyncClient(
             base_url=base_url,
             timeout=timeout,
@@ -131,8 +157,10 @@ class ApiClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the underlying HTTP connection pool."""
+        """Close the underlying HTTP connection pool (and an owned ``ProxyPool``, if any)."""
         await self._http.aclose()
+        if self._owns_proxy_pool and self._proxy_pool is not None:
+            await self._proxy_pool.aclose()
 
     async def get_title(self, slug_url: str, *, fields: list[str] | None = None) -> dict[str, Any]:
         """Fetch raw title metadata for ``slug_url``.
@@ -362,6 +390,8 @@ class ApiClient:
 
     async def _get(self, url: str, *, params: Any = None) -> httpx.Response:
         """Issue a GET request, bounded by concurrency/pacing and retried on 429/5xx."""
+        if self._proxy_pool is not None:
+            return await self._get_via_pool(self._proxy_pool, url, params=params)
         attempt = 0
         while True:
             async with self._semaphore:
@@ -372,14 +402,82 @@ class ApiClient:
             await self._sleep(self._backoff_delay(attempt, response))
             attempt += 1
 
+    async def _get_via_pool(
+        self, pool: ProxyPool, url: str, *, params: Any = None
+    ) -> httpx.Response:
+        """Route a GET request through ``pool`` with instant failover across healthy slots."""
+        request = self._http.build_request("GET", url, params=params)
+        full_url = str(request.url)
+        host = request.url.host
+        headers = request.headers
+        tried: set[int] = set()
+        last_response: httpx.Response | None = None
+        last_transport_error: httpx.TransportError | None = None
+
+        while True:
+            lease = await pool.acquire(
+                host,
+                priority=self._priority,
+                exclude=tried,
+                request_delay=self._request_delay_override,
+            )
+            if lease is None:
+                if last_response is not None:
+                    if (
+                        last_response.status_code == 429
+                        and "Retry-After" not in last_response.headers
+                    ):
+                        cooldown = pool.min_cooldown_remaining(host)
+                        if cooldown is not None:
+                            last_response.headers["Retry-After"] = f"{cooldown:.3f}"
+                    return last_response
+                if last_transport_error is not None:
+                    raise last_transport_error
+                reason = pool.dominant_cooldown_reason(host)
+                if reason == "blocked":
+                    raise AccessBlockedError(full_url, headers_hint=self.headers_hint)
+                if reason == "rate_limited":
+                    raise RateLimitError(pool.min_cooldown_remaining(host))
+                raise LibSocialError(f"All proxies in pool are currently unavailable for {host}")
+
+            tried.add(lease.slot_index)
+            async with lease:
+                try:
+                    response = await lease.client.get(
+                        full_url, headers=headers, timeout=self._timeout
+                    )
+                except httpx.TransportError as exc:
+                    lease.record_error()
+                    last_transport_error = _sanitize_transport_error(exc, lease)
+                    continue
+
+                if 200 <= response.status_code < 300:
+                    lease.record_ok()
+                    return response
+                if response.status_code == 429:
+                    lease.record_rate_limited(retry_after=_parse_retry_after(response))
+                    last_response = response
+                    continue
+                if response.status_code == 403:
+                    media_type = (
+                        response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                    )
+                    if media_type == "application/json":
+                        return response
+                    lease.record_blocked()
+                    last_response = response
+                    continue
+                if 500 <= response.status_code < 600:
+                    lease.record_error()
+                    last_response = response
+                    continue
+                return response
+
     def _backoff_delay(self, attempt: int, response: httpx.Response) -> float:
         if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
+            retry_after = _parse_retry_after(response)
             if retry_after is not None:
-                try:
-                    return float(retry_after)
-                except ValueError:
-                    pass
+                return retry_after
         delay: float = self._retry_base_delay * (2**attempt)
         return delay
 
@@ -395,9 +493,27 @@ class ApiClient:
                 raise AccessBlockedError(str(response.request.url), headers_hint=self.headers_hint)
             raise AuthRequiredError(str(response.request.url))
         if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            raise RateLimitError(float(retry_after) if retry_after else None)
+            raise RateLimitError(_parse_retry_after(response))
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise LibSocialError(f"Unexpected API response: {exc}") from exc
+
+
+def _parse_retry_after(response: httpx.Response) -> float | None:
+    raw = response.headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _sanitize_transport_error(exc: httpx.TransportError, lease: ProxyLease) -> httpx.TransportError:
+    """Return an ``httpx.TransportError`` with any proxy credentials scrubbed from its message."""
+    raw = str(exc)
+    cleaned = lease.sanitize(raw)
+    if cleaned == raw:
+        return exc
+    return type(exc)(cleaned)
