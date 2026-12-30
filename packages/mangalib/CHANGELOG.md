@@ -9,6 +9,12 @@ package follows [Semantic Versioning](https://semver.org/). Entries are generate
 `main` whenever a GitHub Release of this package is published — don't hand-edit released
 sections, fix the underlying commit message/PR title instead.
 
+## [1.1.0](https://github.com/LLIJIYAPNIK/libsocial-sdk/compare/mangalib-v1.0.0..mangalib-v1.1.0) - 2026-12-30
+
+### Added
+
+- Add multi-proxy ImageFetcher, scaled concurrency, and pipelined export() in mangalib
+
 ## [1.0.0](https://github.com/LLIJIYAPNIK/libsocial-sdk/compare/mangalib-v0.2.1..mangalib-v1.0.0) - 2026-11-03
 
 ### Added
