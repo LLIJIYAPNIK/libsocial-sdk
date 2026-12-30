@@ -6,6 +6,12 @@
 
 ::: ranobelib.Catalog
 
+::: ranobelib.ProxyPool
+
+::: ranobelib.ProxySlotSnapshot
+
+::: ranobelib.Priority
+
 ## Models
 
 ::: ranobelib.CatalogPage

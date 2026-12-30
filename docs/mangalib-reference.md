@@ -10,6 +10,12 @@ the API returns for MangaLib is in [API notes](api-notes.md#mangalib-mangalib-py
 
 ::: mangalib.Catalog
 
+::: mangalib.ProxyPool
+
+::: mangalib.ProxySlotSnapshot
+
+::: mangalib.Priority
+
 ## Models
 
 ::: mangalib.CatalogPage
@@ -44,6 +50,12 @@ the API returns for MangaLib is in [API notes](api-notes.md#mangalib-mangalib-py
 ::: mangalib.images.DEFAULT_SERVER_ORDER
 
 ::: mangalib.images.DEFAULT_IMAGE_CONCURRENCY
+
+::: mangalib.images.MAX_POOLED_IMAGE_CONCURRENCY
+
+::: mangalib.images.DEFAULT_PREFETCH_CHAPTERS
+
+::: mangalib.images.DEFAULT_MAX_BUFFERED_PAGES
 
 ::: mangalib.images.DEFAULT_IMAGE_REQUEST_DELAY
 

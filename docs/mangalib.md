@@ -68,6 +68,33 @@ client can open each one (a novel's `slug_url` goes to `ranobelib.RanobeLib`).
 [`Catalog.list_relation_types()`][mangalib.Catalog.list_relation_types] lists the relation
 types.
 
+## Multi-IP egress & pipelined bulk exports
+
+Pass a shared [`ProxyPool`][mangalib.ProxyPool] (`proxy_pool=pool`) or a list of HTTP/HTTPS/
+SOCKS5 proxy URLs (`proxies=[...]`) to [`MangaLib`][mangalib.MangaLib] and
+[`Catalog`][mangalib.Catalog] to scale downloads horizontally while keeping safe per-`(proxy,
+host)` pacing (`0.2s` by default):
+
+```python
+from mangalib import MangaLib, ProxyPool
+
+async with ProxyPool(
+    proxies=["http://user:pass@1.2.3.4:8080", "socks5://user:pass@5.6.7.8:1080"],
+    request_delay=0.2,
+) as pool:
+    async with MangaLib(url, proxy_pool=pool, priority="bulk") as lib:
+        volumes = await lib.download_title()
+        await lib.export(volumes, fmt="cbz", path="out.cbz")
+
+    async with MangaLib(url, proxy_pool=pool, priority="interactive") as lib:
+        data = await lib.download_page(page)
+```
+
+With a `ProxyPool`, `download_title()` fetches chapters concurrently, image downloads fail
+over across healthy proxies on `compress` before falling back to `download`, default image
+concurrency scales up to `min(5 * len(pool), 100)`, and `export()` prefetches upcoming
+chapters with a bounded page buffer (`prefetch_chapters=`, `max_buffered_pages=`).
+
 ## More
 
 - [Examples](https://github.com/LLIJIYAPNIK/libsocial-sdk/tree/main/examples/mangalib): a
