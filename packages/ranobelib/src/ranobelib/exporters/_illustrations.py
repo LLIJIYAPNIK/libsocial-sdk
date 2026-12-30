@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import html
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 
+from libsocial import Priority, ProxyPool
 from ranobelib.models import Cover
 
 _VOID_TAGS = frozenset({"br", "hr", "img"})
@@ -180,4 +181,86 @@ async def download_images(
     """
     semaphore = asyncio.Semaphore(concurrency)
     results = await asyncio.gather(*(_try_download(client, semaphore, url) for url in urls))
+    return {url: data for url, data in zip(urls, results, strict=True) if data is not None}
+
+
+async def _try_download_via_pool(
+    pool: ProxyPool,
+    semaphore: asyncio.Semaphore,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    priority: Priority,
+    timeout: float,
+) -> bytes | None:
+    host = httpx.URL(url).host
+    tried: set[int] = set()
+    async with semaphore:
+        while True:
+            lease = await pool.acquire(host, priority=priority, exclude=tried)
+            if lease is None:
+                return None
+            tried.add(lease.slot_index)
+            async with lease:
+                try:
+                    response = await lease.client.get(
+                        url, headers=headers, timeout=timeout, follow_redirects=True
+                    )
+                except httpx.TransportError:
+                    lease.record_error()
+                    continue
+                if response.is_success:
+                    lease.record_ok()
+                    return response.content
+                if response.status_code == 429:
+                    raw = response.headers.get("Retry-After")
+                    retry_after: float | None = None
+                    if raw is not None:
+                        try:
+                            retry_after = float(raw)
+                        except ValueError:
+                            retry_after = None
+                    lease.record_rate_limited(retry_after=retry_after)
+                    continue
+                if response.status_code == 403:
+                    media_type = (
+                        response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                    )
+                    if media_type != "application/json":
+                        lease.record_blocked()
+                        continue
+                    return None
+                if response.status_code >= 500:
+                    lease.record_error()
+                    continue
+                return None
+
+
+async def download_images_via_pool(
+    pool: ProxyPool,
+    urls: list[str],
+    *,
+    headers: Mapping[str, str],
+    priority: Priority = "interactive",
+    timeout: float = 15.0,
+    concurrency: int | None = None,
+) -> dict[str, bytes]:
+    """Download ``urls`` through ``pool`` with proxy failover, skipping unrecoverable failures."""
+    if not urls:
+        return {}
+    effective = concurrency if concurrency is not None else min(IMAGE_CONCURRENCY * len(pool), 50)
+    semaphore = asyncio.Semaphore(effective)
+    results = await asyncio.gather(
+        *(
+            _try_download_via_pool(
+                pool,
+                semaphore,
+                url,
+                headers=headers,
+                priority=priority,
+                timeout=timeout,
+            )
+            for url in urls
+        )
+    )
     return {url: data for url, data in zip(urls, results, strict=True) if data is not None}

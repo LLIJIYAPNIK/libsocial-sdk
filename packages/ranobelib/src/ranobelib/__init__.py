@@ -1,5 +1,6 @@
 """Async Python SDK for ranobelib.me."""
 
+from libsocial import Priority, ProxyPool, ProxySlotSnapshot
 from ranobelib.cache import CacheStats, cache_stats, clear_cache
 from ranobelib.catalog import Catalog
 from ranobelib.exceptions import (
@@ -50,6 +51,9 @@ __all__ = [
     "Label",
     "MultipleTitleTranslationsError",
     "MultipleTranslationsError",
+    "Priority",
+    "ProxyPool",
+    "ProxySlotSnapshot",
     "RanobeLib",
     "RanobeLibError",
     "RateLimitError",

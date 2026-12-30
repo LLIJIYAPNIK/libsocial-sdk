@@ -7,16 +7,18 @@ adds what depends on a chapter being text: ``estimate_title_size()`` and ``expor
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import inspect
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
-from libsocial import TitleClient
+from libsocial import Priority, ProxyPool, TitleClient
 from libsocial.title import DEFAULT_RATE_LIMIT_RETRIES
 from ranobelib._http import RANOBELIB
 from ranobelib.cache import DEFAULT_CACHE_DIR
 from ranobelib.client import ApiClient
 from ranobelib.console import Verbosity
-from ranobelib.exporters import EXPORTERS
+from ranobelib.exporters import EXPORTERS, Exporter
 from ranobelib.models import Chapter, Title, Volume
 from ranobelib.sizing import DEFAULT_AVERAGE_IMAGE_SIZE, DEFAULT_SAMPLE_SIZE, chapter_size
 
@@ -46,6 +48,9 @@ class RanobeLib(TitleClient[Title, Chapter, Volume]):
         cache_ttl: float | None = None,
         verbosity: Verbosity = False,
         headers: Mapping[str, str] | None = None,
+        proxy_pool: ProxyPool | None = None,
+        proxies: Sequence[str] | None = None,
+        priority: Priority = "interactive",
     ) -> None:
         """Initialize the SDK for a title.
 
@@ -71,6 +76,13 @@ class RanobeLib(TitleClient[Title, Chapter, Volume]):
                 changes which requests it lets through (``AccessBlockedError``): send what it
                 now expects without waiting for an SDK release. ``None`` (the default) sends
                 the defaults as-is.
+            proxy_pool: Reusable ``ProxyPool`` to route API requests and epub/pdf
+                illustration downloads through (borrowed — not closed by ``aclose()``).
+                Mutually exclusive with ``proxies``.
+            proxies: Proxy URLs to construct an owned temporary ``ProxyPool`` from (closed by
+                ``aclose()``). Mutually exclusive with ``proxy_pool``.
+            priority: QoS scheduling priority when using a ``ProxyPool`` — ``"interactive"``
+                (default) or ``"bulk"``.
         """
         super().__init__(
             url,
@@ -78,10 +90,17 @@ class RanobeLib(TitleClient[Title, Chapter, Volume]):
             cache_ttl=cache_ttl,
             verbosity=verbosity,
             headers=headers,
+            proxy_pool=proxy_pool,
+            proxies=proxies,
+            priority=priority,
         )
 
     def _create_client(self, headers: Mapping[str, str] | None) -> ApiClient:
-        return ApiClient(headers=headers)
+        return ApiClient(
+            headers=headers,
+            proxy_pool=self._proxy_pool,
+            priority=self._priority,
+        )
 
     async def estimate_title_size(
         self,
@@ -177,7 +196,17 @@ class RanobeLib(TitleClient[Title, Chapter, Volume]):
             available = ", ".join(sorted(EXPORTERS)) or "(none registered)"
             raise ValueError(f"Unknown export format {fmt!r}. Available: {available}")
         title = await self.get_info()
+        exporter = self._instantiate_exporter(exporter_cls)
         with self._reporter.progress(f"Exporting to {fmt}", len(chapters)) as advance:
-            return await exporter_cls().export(
+            return await exporter.export(
                 title, chapters, Path(path), on_chapter=advance, headers=self._headers
             )
+
+    def _instantiate_exporter(self, exporter_cls: type[Exporter]) -> Exporter:
+        if self._proxy_pool is not None:
+            params = inspect.signature(exporter_cls).parameters
+            if "proxy_pool" in params:
+                factory: Any = exporter_cls
+                exporter: Exporter = factory(proxy_pool=self._proxy_pool, priority=self._priority)
+                return exporter
+        return exporter_cls()
